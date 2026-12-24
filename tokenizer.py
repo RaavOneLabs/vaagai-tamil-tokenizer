@@ -13,10 +13,12 @@ Run built-in 500-line speed benchmark:
 """
 
 import glob
+import json
+import re
 import time
 import unicodedata
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import torch
 
@@ -33,6 +35,24 @@ from model import (
     VaagaiNeuralTokenizer,
 )
 
+SPECIAL_TOKENS = ["<PAD>", "<BOS>", "<EOS>", "<UNK>"]
+BYTE_TOKENS = [f"<0x{b:02X}>" for b in range(256)]
+_WS_SPLIT_RE = re.compile(r"(\s+)")
+
+
+def normalize_tamil(text: str) -> str:
+    """Normalize Tamil Unicode (NFC) and remove stray ZWNJ/ZWJ characters."""
+    text = unicodedata.normalize("NFC", text)
+    return text.replace("\u200c", "").replace("\u200d", "")
+
+
+def _build_default_vocab() -> Dict[str, int]:
+    """Minimal lossless vocab: special tokens + 256 UTF-8 byte fallback tokens."""
+    vocab: Dict[str, int] = {}
+    for tok in SPECIAL_TOKENS + BYTE_TOKENS:
+        vocab[tok] = len(vocab)
+    return vocab
+
 
 def _find_latest_ckpt(ckpt_dir: Path) -> Path:
     files = sorted(ckpt_dir.glob("vaagai_step_*.pt"))
@@ -42,7 +62,7 @@ def _find_latest_ckpt(ckpt_dir: Path) -> Path:
 
 
 class VaagaiTokenizer:
-    """High-speed, Akshara-safe Tamil Neural Tokenizer (Vaagai v1)."""
+    """High-speed, Akshara-safe, Lossless Tamil Neural Tokenizer (Vaagai v2)."""
 
     def __init__(
         self,
@@ -50,15 +70,36 @@ class VaagaiTokenizer:
         device: Optional[str | torch.device] = None,
         threshold: float = 0.5,
         use_fp16: bool = True,
+        vocab_path: Optional[str | Path] = None,
+        normalize: bool = True,
     ):
-        self.device = torch.device(device) if device is not None else torch.device(
-            "cuda" if torch.cuda.is_available() else "cpu"
-        )
+        # Safe CPU/GPU fallback
+        if device is not None:
+            requested = torch.device(device)
+            if requested.type == "cuda" and not torch.cuda.is_available():
+                print("[VaagaiTokenizer] CUDA requested but not available; falling back to CPU.")
+                self.device = torch.device("cpu")
+            else:
+                self.device = requested
+        else:
+            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
         self.threshold = threshold
         self.use_fp16 = bool(use_fp16 and self.device.type == "cuda")
+        self.normalize = normalize
 
         path = Path(ckpt_path) if ckpt_path is not None else _find_latest_ckpt(VAAGAI_DIR / "checkpoints")
-        ckpt = torch.load(str(path), map_location=self.device, weights_only=False)
+        try:
+            ckpt = torch.load(str(path), map_location=self.device, weights_only=False)
+        except RuntimeError as e:
+            if self.device.type != "cpu":
+                print(f"[VaagaiTokenizer] Failed to load on {self.device} ({e}); falling back to CPU.")
+                self.device = torch.device("cpu")
+                self.use_fp16 = False
+                ckpt = torch.load(str(path), map_location=self.device, weights_only=False)
+            else:
+                raise
+
         self.cfg = VaagaiConfig(**ckpt["config"])
         self.step = int(ckpt["step"])
         self.ckpt_path = path
@@ -68,6 +109,43 @@ class VaagaiTokenizer:
         self.model.eval()
         if self.use_fp16:
             self.model = self.model.half()
+
+        # Vocab setup: load explicit vocab_path, default vaagai/vocab.json if present, else byte fallback vocab
+        default_vocab_path = VAAGAI_DIR / "vocab.json"
+        if vocab_path is not None:
+            self.load_vocab(vocab_path)
+        elif default_vocab_path.exists():
+            self.load_vocab(default_vocab_path)
+        else:
+            self._set_vocab(_build_default_vocab())
+
+    def _set_vocab(self, vocab: Dict[str, int]) -> None:
+        # Ensure special tokens and byte fallback tokens exist
+        merged = dict(vocab)
+        for tok in SPECIAL_TOKENS + BYTE_TOKENS:
+            if tok not in merged:
+                merged[tok] = len(merged)
+        self.vocab: Dict[str, int] = merged
+        self.id_to_token: Dict[int, str] = {i: t for t, i in merged.items()}
+        self.pad_id = merged["<PAD>"]
+        self.bos_id = merged["<BOS>"]
+        self.eos_id = merged["<EOS>"]
+        self.unk_id = merged["<UNK>"]
+        self._byte_token_ids = [merged[f"<0x{b:02X}>"] for b in range(256)]
+        self._id_to_byte = {merged[f"<0x{b:02X}>"]: b for b in range(256)}
+
+    @property
+    def vocab_size(self) -> int:
+        return len(self.vocab)
+
+    def load_vocab(self, path: str | Path) -> None:
+        with open(path, "r", encoding="utf-8") as f:
+            vocab = json.load(f)
+        self._set_vocab(vocab)
+
+    def save_vocab(self, path: str | Path) -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.vocab, f, ensure_ascii=False, indent=2)
 
     @staticmethod
     def _split_text_from_probs(text: str, probs: List[float], threshold: float) -> List[str]:
@@ -91,6 +169,77 @@ class VaagaiTokenizer:
         if not text:
             return []
         return self.tokenize_batch([text], batch_size=1, threshold=threshold)[0]
+
+    def encode(
+        self,
+        text: str,
+        add_bos: bool = False,
+        add_eos: bool = False,
+        threshold: Optional[float] = None,
+        normalize: Optional[bool] = None,
+    ) -> List[int]:
+        """Lossless encode to token IDs with UTF-8 byte fallback (0% <UNK>)."""
+        if normalize if normalize is not None else self.normalize:
+            text = normalize_tamil(text)
+
+        ids: List[int] = []
+        if add_bos:
+            ids.append(self.bos_id)
+
+        if text:
+            # Split into whitespace vs non-whitespace runs so spaces/newlines are preserved losslessly
+            parts = _WS_SPLIT_RE.split(text)
+            non_ws = [p for i, p in enumerate(parts) if i % 2 == 0 and p]
+            tok_lists = self.tokenize_batch(non_ws, batch_size=64, threshold=threshold) if non_ws else []
+            non_ws_idx = 0
+
+            for i, part in enumerate(parts):
+                if not part:
+                    continue
+                if i % 2 == 1:
+                    chunks = [part]
+                else:
+                    chunks = tok_lists[non_ws_idx]
+                    non_ws_idx += 1
+
+                for ch in chunks:
+                    tid = self.vocab.get(ch)
+                    if tid is not None:
+                        ids.append(tid)
+                    else:
+                        # Byte fallback -> 0% <UNK>
+                        for b in ch.encode("utf-8"):
+                            ids.append(self._byte_token_ids[b])
+
+        if add_eos:
+            ids.append(self.eos_id)
+        return ids
+
+    def decode(self, ids: List[int], skip_special_tokens: bool = True) -> str:
+        """Exact lossless decode from token IDs back to string."""
+        special_ids = {self.pad_id, self.bos_id, self.eos_id, self.unk_id}
+        out_parts: List[str] = []
+        byte_buf = bytearray()
+
+        def flush_bytes() -> None:
+            if byte_buf:
+                out_parts.append(byte_buf.decode("utf-8", errors="replace"))
+                byte_buf.clear()
+
+        for tid in ids:
+            b = self._id_to_byte.get(tid)
+            if b is not None:
+                byte_buf.append(b)
+                continue
+            flush_bytes()
+            if skip_special_tokens and tid in special_ids:
+                continue
+            tok = self.id_to_token.get(tid)
+            if tok is not None:
+                out_parts.append(tok)
+
+        flush_bytes()
+        return "".join(out_parts)
 
     @classmethod
     def from_pretrained(cls, ckpt_path: Optional[str | Path] = None, **kwargs) -> "VaagaiTokenizer":
